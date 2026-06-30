@@ -2392,6 +2392,10 @@ async fn websocket_reachability_check(
                 "server model present: {}",
                 probe.server_model_present
             ));
+            details.push(format!(
+                "turn state header present: {}",
+                probe.turn_state_header_present
+            ));
             if let Some(close) = probe.immediate_close {
                 details.push(format!("immediate close code: {}", close.code));
                 details.push(format!("immediate close reason: {}", close.reason));

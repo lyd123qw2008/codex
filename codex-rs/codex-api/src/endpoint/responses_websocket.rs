@@ -317,6 +317,8 @@ pub struct ResponsesWebsocketProbe {
     pub models_etag_present: bool,
     /// Whether the server returned a server-selected model in the upgrade response.
     pub server_model_present: bool,
+    /// Whether the server returned the Codex same-turn sticky routing header.
+    pub turn_state_header_present: bool,
     /// Close frame received immediately after upgrade, when one arrives quickly.
     pub immediate_close: Option<ResponsesWebsocketClose>,
 }
@@ -349,7 +351,7 @@ impl ResponsesWebsocketClient {
             merge_request_headers(&self.provider.headers, extra_headers, default_headers);
         self.auth.add_auth_headers(&mut headers);
 
-        let (stream, _status, server_reasoning_included, models_etag, server_model) =
+        let (stream, _status, server_reasoning_included, models_etag, server_model, _) =
             connect_websocket(ws_url, headers, turn_state.clone()).await?;
         Ok(ResponsesWebsocketConnection::new(
             stream,
@@ -383,8 +385,14 @@ impl ResponsesWebsocketClient {
             merge_request_headers(&self.provider.headers, extra_headers, default_headers);
         self.auth.add_auth_headers(&mut headers);
 
-        let (mut stream, status, reasoning_included, models_etag, server_model) =
-            connect_websocket(ws_url.clone(), headers, /*turn_state*/ None).await?;
+        let (
+            mut stream,
+            status,
+            reasoning_included,
+            models_etag,
+            server_model,
+            turn_state_header_present,
+        ) = connect_websocket(ws_url.clone(), headers, /*turn_state*/ None).await?;
         let immediate_close = tokio::time::timeout(immediate_close_timeout, stream.next())
             .await
             .ok()
@@ -401,6 +409,7 @@ impl ResponsesWebsocketClient {
             reasoning_included,
             models_etag_present: models_etag.is_some(),
             server_model_present: server_model.is_some(),
+            turn_state_header_present,
             immediate_close,
         })
     }
@@ -439,7 +448,17 @@ async fn connect_websocket(
     url: Url,
     headers: HeaderMap,
     turn_state: Option<Arc<OnceLock<String>>>,
-) -> Result<(WsStream, StatusCode, bool, Option<String>, Option<String>), ApiError> {
+) -> Result<
+    (
+        WsStream,
+        StatusCode,
+        bool,
+        Option<String>,
+        Option<String>,
+        bool,
+    ),
+    ApiError,
+> {
     ensure_rustls_crypto_provider();
     info!("connecting to websocket: {url}");
 
@@ -489,11 +508,13 @@ async fn connect_websocket(
         .get(OPENAI_MODEL_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
+    let turn_state_header = response
+        .headers()
+        .get(X_CODEX_TURN_STATE_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let turn_state_header_present = turn_state_header.is_some();
     if let Some(turn_state) = turn_state
-        && let Some(header_value) = response
-            .headers()
-            .get(X_CODEX_TURN_STATE_HEADER)
-            .and_then(|value| value.to_str().ok())
+        && let Some(header_value) = turn_state_header
     {
         let _ = turn_state.set(header_value.to_string());
     }
@@ -503,6 +524,7 @@ async fn connect_websocket(
         reasoning_included,
         models_etag,
         server_model,
+        turn_state_header_present,
     ))
 }
 
@@ -816,12 +838,24 @@ fn serialize_websocket_request(request: &ResponsesWsRequest) -> Result<String, A
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::AuthProvider;
     use crate::common::ResponseCreateWsRequest;
+    use crate::provider::RetryConfig;
     use codex_protocol::models::ContentItem;
     use codex_protocol::models::ResponseItem;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use std::collections::HashMap;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async_with_config;
+    use tokio_tungstenite::tungstenite::handshake::server::Request;
+    use tokio_tungstenite::tungstenite::handshake::server::Response;
+
+    struct NoAuth;
+
+    impl AuthProvider for NoAuth {
+        fn add_auth_headers(&self, _headers: &mut HeaderMap) {}
+    }
 
     #[test]
     fn direct_serialization_preserves_websocket_request_payload() {
@@ -872,6 +906,71 @@ mod tests {
     fn websocket_config_enables_permessage_deflate() {
         let config = websocket_config();
         assert!(config.extensions.permessage_deflate.is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_handshake_reports_turn_state_header_presence() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let _ws = accept_hdr_async_with_config(
+                stream,
+                |_request: &Request, mut response: Response| {
+                    response.headers_mut().insert(
+                        X_CODEX_TURN_STATE_HEADER,
+                        HeaderValue::from_static("turn-state-1"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert(X_MODELS_ETAG_HEADER, HeaderValue::from_static("etag-1"));
+                    Ok(response)
+                },
+                Some(websocket_config()),
+            )
+            .await
+            .expect("accept ws");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let provider = Provider {
+            name: "test".to_string(),
+            base_url: format!("http://{addr}"),
+            query_params: None,
+            headers: HeaderMap::new(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                base_delay: Duration::from_millis(1),
+                retry_429: false,
+                retry_5xx: false,
+                retry_transport: false,
+            },
+            stream_idle_timeout: Duration::from_secs(5),
+        };
+        let client = ResponsesWebsocketClient::new(provider, Arc::new(NoAuth));
+
+        let probe = client
+            .probe_handshake(
+                HeaderMap::new(),
+                HeaderMap::new(),
+                Duration::from_millis(10),
+            )
+            .await
+            .expect("probe handshake");
+
+        assert_eq!(
+            probe,
+            ResponsesWebsocketProbe {
+                url: format!("ws://{addr}/responses"),
+                status: StatusCode::SWITCHING_PROTOCOLS,
+                reasoning_included: false,
+                models_etag_present: true,
+                server_model_present: false,
+                turn_state_header_present: true,
+                immediate_close: None,
+            }
+        );
+        server.await.expect("server task");
     }
 
     #[test]
